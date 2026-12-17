@@ -4,6 +4,7 @@
 
 #include <tuple>
 
+#include "tools/latency_profiler.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 
@@ -233,7 +234,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   if (armors.empty()) return false;
 
   auto & armor = armors.front();
-  solver_.solve(armor);
+  {
+    tools::ScopedLatencyTimer timer("4a_solver_pnp_opt");
+    solver_.solve(armor);
+  }
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -256,7 +260,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
+    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 0, 1}};
     target_ = Target(armor, t, 0.2, 4, P0_dig);
   }
 
@@ -265,7 +269,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
 bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
 {
-  target_.predict(t);
+  {
+    tools::ScopedLatencyTimer timer("4b_ekf_predict");
+    target_.predict(t);
+  }
 
   int found_count = 0;
   double min_x = 1e10;  // 画面最左侧
@@ -277,6 +284,8 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (found_count == 0) return false;
 
+  double solve_ms = 0.0;
+  double update_ms = 0.0;
   for (auto & armor : armors) {
     if (
       armor.name != target_.name || armor.type != target_.armor_type
@@ -284,10 +293,18 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
     )
       continue;
 
+    auto t_s = std::chrono::steady_clock::now();
     solver_.solve(armor);
+    solve_ms +=
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s).count();
 
+    auto t_u = std::chrono::steady_clock::now();
     target_.update(armor);
+    update_ms +=
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u).count();
   }
+  tools::LatencyProfiler::instance().record("4a_solver_pnp_opt", solve_ms);
+  tools::LatencyProfiler::instance().record("4c_ekf_update", update_ms);
 
   return true;
 }

@@ -25,6 +25,7 @@ private:
   {
     cv::Mat img;
     std::chrono::steady_clock::time_point timestamp;
+    std::chrono::steady_clock::time_point push_time;
   };
 
   double exposure_us_;

@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include "tools/img_tools.hpp"
+#include "tools/latency_profiler.hpp"
 #include "tools/logger.hpp"
 
 namespace auto_aim
@@ -61,6 +62,7 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
     return std::list<Armor>();
   }
 
+  auto t_pre_start = std::chrono::steady_clock::now();
   cv::Mat bgr_img;
   if (use_roi_) {
     if (roi_.width == -1) {  // -1 表示该维度不裁切
@@ -85,18 +87,24 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
   auto roi = cv::Rect(0, 0, w, h);
   cv::resize(bgr_img, input(roi), {w, h});
   ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
+  tools::LatencyProfiler::instance().record_since("3a_yolo_preprocess", t_pre_start);
 
   // infer
+  auto t_infer_start = std::chrono::steady_clock::now();
   auto infer_request = compiled_model_.create_infer_request();
   infer_request.set_input_tensor(input_tensor);
   infer_request.infer();
+  tools::LatencyProfiler::instance().record_since("3b_yolo_infer", t_infer_start);
 
   // postprocess
+  auto t_post_start = std::chrono::steady_clock::now();
   auto output_tensor = infer_request.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
-  return parse(scale, output, raw_img, frame_count);
+  auto armors = parse(scale, output, raw_img, frame_count);
+  tools::LatencyProfiler::instance().record_since("3c_yolo_post_all", t_post_start);
+  return armors;
 }
 
 std::list<Armor> YOLOV5::parse(
@@ -170,6 +178,8 @@ std::list<Armor> YOLOV5::parse(
   }
 
   tmp_img_ = bgr_img;
+  double traditional_ms = 0.0;
+  bool ran_traditional = false;
   for (auto it = armors.begin(); it != armors.end();) {
     if (!check_name(*it)) {
       it = armors.erase(it);
@@ -181,10 +191,20 @@ std::list<Armor> YOLOV5::parse(
       continue;
     }
     // 使用传统方法二次矫正角点
-    if (use_traditional_) detector_.detect(*it, bgr_img);
+    if (use_traditional_) {
+      auto t_trad = std::chrono::steady_clock::now();
+      detector_.detect(*it, bgr_img);
+      traditional_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_trad)
+          .count();
+      ran_traditional = true;
+    }
 
     it->center_norm = get_center_norm(bgr_img, it->center);
     ++it;
+  }
+  if (ran_traditional) {
+    tools::LatencyProfiler::instance().record("3d_yolo_traditional_refine", traditional_ms);
   }
 
   if (debug_) draw_detections(bgr_img, armors, frame_count);

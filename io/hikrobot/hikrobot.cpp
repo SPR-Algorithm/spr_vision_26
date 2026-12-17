@@ -2,6 +2,7 @@
 
 #include <libusb-1.0/libusb.h>
 
+#include "tools/latency_profiler.hpp"
 #include "tools/logger.hpp"
 
 using namespace std::chrono_literals;
@@ -46,6 +47,7 @@ void HikRobot::read(cv::Mat & img, std::chrono::steady_clock::time_point & times
 {
   CameraData data;
   queue_.pop(data);
+  tools::LatencyProfiler::instance().record_since("5a_queue_cam_wait", data.push_time);
 
   img = data.img;
   timestamp = data.timestamp;
@@ -104,11 +106,13 @@ void HikRobot::capture_start()
     MV_CC_PIXEL_CONVERT_PARAM cvt_param;
 
     while (!capture_quit_) {
+      auto t_loop_start = std::chrono::steady_clock::now();
       std::this_thread::sleep_for(1ms);
 
       unsigned int ret;
       unsigned int nMsec = 100;
 
+      auto t_sdk_start = std::chrono::steady_clock::now();
       ret = MV_CC_GetImageBuffer(handle_, &raw, nMsec);
       if (ret != MV_OK) {
         tools::logger()->warn("MV_CC_GetImageBuffer failed: {:#x}", ret);
@@ -116,6 +120,7 @@ void HikRobot::capture_start()
       }
 
       auto timestamp = std::chrono::steady_clock::now();
+      tools::LatencyProfiler::instance().record_since("1a_cam_sdk_get_buffer", t_sdk_start);
       cv::Mat img(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight), CV_8U, raw.pBufAddr);
 
       cvt_param.nWidth = raw.stFrameInfo.nWidth;
@@ -138,16 +143,20 @@ void HikRobot::capture_start()
         {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
         {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
         {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
+      auto t_cvt_start = std::chrono::steady_clock::now();
       cv::cvtColor(img, dst_image, type_map.at(pixel_type));
+      tools::LatencyProfiler::instance().record_since("1b_cam_bayer_to_rgb", t_cvt_start);
       img = dst_image;
 
-      queue_.push({img, timestamp});
+      auto push_time = std::chrono::steady_clock::now();
+      queue_.push({img, timestamp, push_time});
 
       ret = MV_CC_FreeImageBuffer(handle_, &raw);
       if (ret != MV_OK) {
         tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
         break;
       }
+      tools::LatencyProfiler::instance().record_since("1c_cam_capture_loop", t_loop_start);
     }
 
     capturing_ = false;

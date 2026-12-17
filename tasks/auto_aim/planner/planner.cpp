@@ -2,6 +2,7 @@
 
 #include <vector>
 
+#include "tools/latency_profiler.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/trajectory.hpp"
 #include "tools/yaml.hpp"
@@ -44,6 +45,7 @@ Plan Planner::plan(Target target, double bullet_speed) {
   double yaw0;
   Trajectory traj;
   try {
+    tools::ScopedLatencyTimer timer("6a_mpc_get_traj");
     yaw0 = aim(target, bullet_speed)(0);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception &e) {
@@ -52,19 +54,26 @@ Plan Planner::plan(Target target, double bullet_speed) {
   }
 
   // 3. Solve yaw
-  Eigen::VectorXd x0(2);
-  x0 << traj(0, 0), traj(1, 0);
-  tiny_set_x0(yaw_solver_, x0);
+  {
+    tools::ScopedLatencyTimer timer("6b_mpc_solve_yaw");
+    Eigen::VectorXd x0(2);
+    x0 << traj(0, 0), traj(1, 0);
+    tiny_set_x0(yaw_solver_, x0);
 
-  yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
-  tiny_solve(yaw_solver_);
+    yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
+    tiny_solve(yaw_solver_);
+  }
 
   // 4. Solve pitch
-  x0 << traj(2, 0), traj(3, 0);
-  tiny_set_x0(pitch_solver_, x0);
+  {
+    tools::ScopedLatencyTimer timer("6c_mpc_solve_pitch");
+    Eigen::VectorXd x0(2);
+    x0 << traj(2, 0), traj(3, 0);
+    tiny_set_x0(pitch_solver_, x0);
 
-  pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
-  tiny_solve(pitch_solver_);
+    pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
+    tiny_solve(pitch_solver_);
+  }
 
   Plan plan;
   plan.control = true;

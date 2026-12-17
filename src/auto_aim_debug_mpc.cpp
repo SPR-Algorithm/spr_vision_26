@@ -22,6 +22,7 @@
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
 #include "tools/img_tools.hpp"
+#include "tools/latency_profiler.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
@@ -101,21 +102,54 @@ int main(int argc, char *argv[]) {
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
-  tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
-  target_queue.push(std::nullopt);
+  struct QueuedTarget {
+    std::optional<auto_aim::Target> target;
+    std::chrono::steady_clock::time_point img_time{};
+    std::chrono::steady_clock::time_point push_time{};
+    uint64_t seq = 0;
+  };
+
+  tools::ThreadSafeQueue<QueuedTarget, true> target_queue(1);
+  target_queue.push(QueuedTarget{std::nullopt, {}, {}, 0});
 
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
     auto t0 = std::chrono::steady_clock::now();
     uint16_t last_bullet_count = 0;
+    uint64_t last_seen_seq = 0;
 
     while (!quit) {
-      auto target = target_queue.front();
-      auto gs = gimbal.state();
-      auto plan = planner.plan(target, gs.bullet_speed);
+      auto queued = target_queue.front();
+      auto target = queued.target;
+      bool is_new_seq = (queued.seq != 0 && queued.seq != last_seen_seq);
+      if (is_new_seq) {
+        tools::LatencyProfiler::instance().record_since("5c_queue_target_first_wait",
+                                                        queued.push_time);
+        last_seen_seq = queued.seq;
+      }
+      if (queued.seq != 0) {
+        tools::LatencyProfiler::instance().record_since("5d_queue_target_age",
+                                                        queued.push_time);
+      }
 
-      gimbal.send(plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc,
-                  plan.pitch, plan.pitch_vel, plan.pitch_acc);
+      auto gs = gimbal.state();
+      auto t_plan_start = std::chrono::steady_clock::now();
+      auto plan = planner.plan(target, gs.bullet_speed);
+      if (target.has_value()) {
+        tools::LatencyProfiler::instance().record_since("6_mpc_plan_total_active",
+                                                        t_plan_start);
+      }
+
+      {
+        tools::ScopedLatencyTimer timer("7_serial_write_syscall");
+        gimbal.send(plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc,
+                    plan.pitch, plan.pitch_vel, plan.pitch_acc);
+      }
+
+      if (is_new_seq) {
+        tools::LatencyProfiler::instance().record_since("8b_e2e_img_to_serial_send",
+                                                        queued.img_time);
+      }
 
       auto fired = gs.bullet_count > last_bullet_count;
       last_bullet_count = gs.bullet_count;
@@ -123,7 +157,7 @@ int main(int argc, char *argv[]) {
       nlohmann::json data;
       data["t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
 
-      data["gimbal_yaw"] = -gs.yaw;
+      data["gimbal_yaw"] = gs.yaw;
       data["gimbal_yaw_vel"] = gs.yaw_vel;
       data["gimbal_pitch"] = gs.pitch;
       data["gimbal_pitch_vel"] = gs.pitch_vel;
@@ -182,20 +216,38 @@ int main(int argc, char *argv[]) {
   std::string fps_text = "FPS: --";
   auto fps_timer = std::chrono::steady_clock::now();
 
+  uint64_t target_seq = 0;
   while (!exiter.exit()) {
     auto frame_start = std::chrono::steady_clock::now();
     camera.read(img, t);
-    auto q = gimbal.q(t);
+
+    Eigen::Quaterniond q;
+    {
+      tools::ScopedLatencyTimer timer("5b_queue_imu_q_wait");
+      q = gimbal.q(t);
+    }
 
     solver.set_R_gimbal2world(q);
-    auto armors = yolo.detect(img);
+    std::list<auto_aim::Armor> armors;
+    {
+      tools::ScopedLatencyTimer timer("3_yolo_total");
+      armors = yolo.detect(img);
+    }
     std::vector<debug::ReprojectionData> reprojections;
 
-    auto targets = tracker.track(armors, t);
+    std::list<auto_aim::Target> targets;
+    {
+      tools::ScopedLatencyTimer timer("4_tracker_total");
+      targets = tracker.track(armors, t);
+    }
+    auto push_time = std::chrono::steady_clock::now();
+    target_seq++;
     if (!targets.empty())
-      target_queue.push(targets.front());
+      target_queue.push(QueuedTarget{targets.front(), t, push_time, target_seq});
     else
-      target_queue.push(std::nullopt);
+      target_queue.push(QueuedTarget{std::nullopt, t, push_time, target_seq});
+    tools::LatencyProfiler::instance().record_since("8a_e2e_img_to_target_push", t);
+    tools::LatencyProfiler::instance().maybe_report(2.0);
 
     if (!targets.empty()) {
       auto target = targets.front();
@@ -287,6 +339,7 @@ int main(int argc, char *argv[]) {
     plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
 
+  tools::LatencyProfiler::instance().dump_summary_and_csv("logs");
   debug::DebugBus::instance().shutdown();
 
   return 0;
